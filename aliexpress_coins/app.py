@@ -426,9 +426,19 @@ async def load_task_list(page, run):
             await page.goto(COIN_URL, wait_until="domcontentloaded", timeout=90000)
         except PlaywrightError:
             continue
-        for _ in range(60):
+        # Some layouts request task.delivery.query only when the drawer opens.
+        drawer = page.get_by_text(EARN_MORE_RE).filter(visible=True).first
+        opened = False
+        for tick in range(60):
             if run["tasks"] is not None:
                 return [m for g in run["tasks"] for m in g.get("materials", [])]
+            if tick >= 3 and not opened:
+                try:
+                    if await drawer.is_visible() and run["tasks"] is None:
+                        await drawer.click(timeout=3000)
+                        opened = True
+                except PlaywrightError:
+                    pass  # the button may be replaced during rendering
             await page.wait_for_timeout(1000)
     return None
 
@@ -504,10 +514,12 @@ async def do_tasks(ctx, page, run, force=frozenset()):
     tries = collections.Counter()
     deadline = time.monotonic() + TASKS_BUDGET
     tasks, new, failures, reasons = [], {}, [], {}
+    load_failed = False
     earned_before = sum(run["earned"])
     while time.monotonic() < deadline:
         tasks = await load_task_list(page, run)
         if tasks is None:
+            load_failed = True
             failures.append("The task list did not load")
             break
         for m in tasks:
@@ -554,6 +566,7 @@ async def do_tasks(ctx, page, run, force=frozenset()):
         "failed": [i["title"] for i in items if i["state"] == "failed"],
         "items": items,
         "new": [f"{t} ({why})" for t, why in new.items()],
+        "load_failed": load_failed,
         "earned": sum(run["earned"]) - earned_before,
     }
 
@@ -569,7 +582,8 @@ async def run_tasks(ctx, page, run, force=frozenset()):
         await save_tasks(status="error", detail=f"{type(e).__name__}: {e}"[:500],
                          checked_at=now().isoformat(timespec="seconds"))
         return
-    await save_tasks(status="finished", detail="; ".join(run["log"])[:500], coins=coins + r["earned"],
+    await save_tasks(status="error" if r["load_failed"] else "finished",
+                     detail="; ".join(run["log"])[:500], coins=coins + r["earned"],
                      done=r["done"], skipped=r["skipped"], failed=r["failed"], items=r["items"],
                      new=r["new"], checked_at=now().isoformat(timespec="seconds"))
 

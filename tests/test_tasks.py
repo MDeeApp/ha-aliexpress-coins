@@ -1,0 +1,58 @@
+"""Run from the repo root with PYTHONPATH=aliexpress_coins python -m unittest discover -s tests."""
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import app
+
+
+class TaskListTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.run_state = {"earned": [], "completes": []}
+        self.page = MagicMock()
+        self.page.goto = AsyncMock()
+        self.page.wait_for_timeout = AsyncMock()
+        self.drawer = self.page.get_by_text.return_value.filter.return_value.first
+        self.drawer.is_visible = AsyncMock(return_value=True)
+        self.drawer.click = AsyncMock()
+        self.task = {"taskId": 1, "mainTitle": "View Super discounts"}
+
+    def deliver(self, *args, **kwargs):
+        self.run_state["tasks"] = [{"materials": [self.task]}]
+
+    async def test_auto_loaded_list(self):
+        self.page.goto.side_effect = self.deliver
+        self.assertEqual(await app.load_task_list(self.page, self.run_state), [self.task])
+        self.drawer.click.assert_not_awaited()
+
+    async def test_lazy_list(self):
+        self.assertRegex("Earn more coins", app.EARN_MORE_RE)
+        self.drawer.click.side_effect = self.deliver
+        self.assertEqual(await app.load_task_list(self.page, self.run_state), [self.task])
+        self.drawer.click.assert_awaited_once()
+
+    async def test_empty_response_is_valid(self):
+        def empty(*args, **kwargs):
+            self.run_state["tasks"] = []
+
+        self.page.goto.side_effect = empty
+        self.assertEqual(await app.load_task_list(self.page, self.run_state), [])
+        self.drawer.click.assert_not_awaited()
+
+    async def test_replaced_button(self):
+        def click(*args, **kwargs):
+            if self.drawer.click.await_count == 1:
+                raise app.PlaywrightError("detached")
+            self.deliver()
+
+        self.drawer.click.side_effect = click
+        self.assertEqual(await app.load_task_list(self.page, self.run_state), [self.task])
+        self.assertEqual(self.drawer.click.await_count, 2)
+
+    async def test_missing_response_reports_error(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "SEEN_FILE", tmp + "/seen"), \
+                patch.object(app, "load_status", return_value={}), patch.object(app, "save_tasks") as save:
+            await app.run_tasks(None, self.page, self.run_state)
+        self.assertEqual(self.drawer.click.await_count, 2)
+        self.assertEqual(save.await_args.kwargs["status"], "error")
+        self.assertIn("did not load", save.await_args.kwargs["detail"])
