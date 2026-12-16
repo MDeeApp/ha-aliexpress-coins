@@ -1198,6 +1198,7 @@ app.router.add_post("/api/tasks", api_tasks)
 app.router.add_post("/login/import", panel_import)
 app.router.add_post("/login/token", panel_token)
 app.router.add_get("/last.png", last_png)
-app.router.add_static("/novnc/", "/usr/share/novnc")
+if os.path.isdir("/usr/share/novnc"):  # only inside the add-on; the PC worker imports this module too
+    app.router.add_static("/novnc/", "/usr/share/novnc")
 if __name__ == "__main__":
     web.run_app(app, port=8099)
