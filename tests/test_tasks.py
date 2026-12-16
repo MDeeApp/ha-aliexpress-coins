@@ -56,3 +56,22 @@ class TaskListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.drawer.click.await_count, 2)
         self.assertEqual(save.await_args.kwargs["status"], "error")
         self.assertIn("did not load", save.await_args.kwargs["detail"])
+
+    async def run_repeated_task(self, progress):
+        task = dict(self.task, type=0, materialUrl="https://m.aliexpress.com/", timesLimit=3)
+        deliveries = [[dict(task, timesJoined=n)] for n in progress]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "SEEN_FILE", tmp + "/seen"), \
+                patch.object(app, "load_task_list", side_effect=deliveries), \
+                patch.object(app, "do_task") as tap:
+            result = await app.do_tasks(None, self.page, self.run_state)
+        return tap.await_count, result
+
+    async def test_three_required_visits(self):
+        count, result = await self.run_repeated_task([0, 1, 2, 3])
+        self.assertEqual(count, 3)
+        self.assertEqual(result["done"], ["View Super discounts"])
+
+    async def test_retry_limit_without_progress(self):
+        count, result = await self.run_repeated_task([0, 1, 1, 1])
+        self.assertEqual(count, 3)
+        self.assertEqual(result["failed"], ["View Super discounts"])

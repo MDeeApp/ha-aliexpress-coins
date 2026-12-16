@@ -398,6 +398,11 @@ def task_done(m):
     return m.get("instanceStatus") == 2 or m.get("timesJoined", 0) >= m.get("timesLimit", 1)
 
 
+def task_step(m):
+    # A task may require three visits. Only retries at the same progress count together.
+    return m.get("taskId"), m.get("timesJoined", 0)
+
+
 def skip_reason(m):
     """Why a coin task is left alone, or None if the add-on may do it."""
     text = " ".join(str(m.get(k) or "") for k in ("mainTitle", "secondTitle", "materialUrl", "behaviorConfig"))
@@ -529,11 +534,11 @@ async def do_tasks(ctx, page, run, force=frozenset()):
                 if not first_run:
                     new[task_title(m)] = skip_reason(m) or "done automatically"
         todo = [m for m in tasks if not task_done(m) and allowed(m, force)
-                and tries[m.get("taskId")] < TASK_TRIES]
+                and tries[task_step(m)] < TASK_TRIES]
         if not todo:
             break
         m = todo[0]
-        tries[m.get("taskId")] += 1
+        tries[task_step(m)] += 1
         n = len(run["completes"])
         try:
             await do_task(ctx, page, m)
