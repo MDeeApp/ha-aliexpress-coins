@@ -31,6 +31,39 @@ class TaskListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await app.load_task_list(self.page, self.run_state), [self.task])
         self.drawer.click.assert_awaited_once()
 
+    async def test_slow_inline_request_then_drawer_on_next_visit(self):
+        def navigate(*args, **kwargs):
+            if self.page.goto.await_count == 1:
+                event, listener = self.page.on.call_args.args
+                self.assertEqual(event, "request")
+                listener(MagicMock(url="https://acs.aliexpress.com/h5/mtop.aliexpress.interactive.task.delivery.query/1.0/"))
+
+        def advance(ms):
+            if self.page.wait_for_timeout.await_count == 8:
+                self.deliver()
+
+        self.page.goto.side_effect = navigate
+        self.page.wait_for_timeout.side_effect = advance
+        self.assertEqual(await app.load_task_list(self.page, self.run_state), [self.task])
+        self.drawer.click.assert_not_awaited()
+        self.page.remove_listener.assert_called_once_with(*self.page.on.call_args.args)
+
+        self.drawer.click.side_effect = self.deliver
+        self.assertEqual(await app.load_task_list(self.page, self.run_state), [self.task])
+        self.drawer.click.assert_awaited_once()
+        self.assertEqual(self.page.wait_for_timeout.await_count, 12)
+
+    async def test_inline_without_drawer(self):
+        self.drawer.is_visible.return_value = False
+
+        def advance(ms):
+            if self.page.wait_for_timeout.await_count == 10:
+                self.deliver()
+
+        self.page.wait_for_timeout.side_effect = advance
+        self.assertEqual(await app.load_task_list(self.page, self.run_state), [self.task])
+        self.drawer.click.assert_not_awaited()
+
     async def test_empty_response_is_valid(self):
         def empty(*args, **kwargs):
             self.run_state["tasks"] = []

@@ -425,27 +425,41 @@ def load_seen():
 
 async def load_task_list(page, run):
     """Reload the coins page and return its coin tasks (None if the list never arrives)."""
-    for _ in range(2):  # the Pi sometimes needs more than 90 s for this page
-        run["tasks"] = None
-        try:
-            await page.goto(COIN_URL, wait_until="domcontentloaded", timeout=90000)
-        except PlaywrightError:
-            continue
-        # Some layouts request task.delivery.query only when the drawer opens.
-        drawer = page.get_by_text(EARN_MORE_RE).filter(visible=True).first
-        opened = False
-        for tick in range(60):
-            if run["tasks"] is not None:
-                return [m for g in run["tasks"] for m in g.get("materials", [])]
-            if tick >= 3 and not opened:
-                try:
-                    if await drawer.is_visible() and run["tasks"] is None:
-                        await drawer.click(timeout=3000)
-                        opened = True
-                except PlaywrightError:
-                    pass  # the button may be replaced during rendering
-            await page.wait_for_timeout(1000)
-    return None
+    # Detect the layout on each navigation, including changes within one run.
+    def on_request(request):
+        nonlocal requested
+        if "acs.aliexpress.com/h5/mtop" in request.url and "task.delivery.query" in request.url:
+            requested = True
+
+    page.on("request", on_request)
+    try:
+        for _ in range(2):  # the Pi sometimes needs more than 90 s for this page
+            requested = False
+            run["tasks"] = None
+            try:
+                await page.goto(COIN_URL, wait_until="domcontentloaded", timeout=90000)
+            except PlaywrightError:
+                continue
+            drawer = page.get_by_text(EARN_MORE_RE).filter(visible=True).first
+            clicks_left = 2
+            for tick in range(60):
+                if run["tasks"] is not None:
+                    return [m for g in run["tasks"] for m in g.get("materials", [])]
+                # Inline layouts fetch automatically. Give an in-flight request
+                # longer to finish before falling back to the drawer.
+                if tick >= 3 and clicks_left:
+                    try:
+                        if (await drawer.is_visible() and run["tasks"] is None
+                                and (not requested or tick >= 15)):
+                            clicks_left -= 1
+                            await drawer.click(timeout=3000)
+                            clicks_left = 0  # don't toggle the drawer closed
+                    except PlaywrightError:
+                        pass  # the button may be replaced during rendering
+                await page.wait_for_timeout(1000)
+        return None
+    finally:
+        page.remove_listener("request", on_request)
 
 
 async def do_task(ctx, page, m):
