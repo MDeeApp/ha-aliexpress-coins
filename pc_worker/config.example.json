@@ -1,4 +1,5 @@
 {
+  "name": "",
   "mqtt": {
     "host": "homeassistant.local",
     "port": 1883,
@@ -10,5 +11,7 @@
   "locale": "pt-BR",
   "extra_tasks": true,
   "headless": null,
-  "shutdown_delay": 120
+  "shutdown_delay": 120,
+  "auto_update": true,
+  "update_check_hours": 6
 }

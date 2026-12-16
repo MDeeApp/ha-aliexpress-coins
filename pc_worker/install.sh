@@ -14,6 +14,8 @@ if [ ! -f "$here/config.json" ]; then
     exit 1
 fi
 
+command -v git >/dev/null || { echo "git not found: the worker needs it to keep itself up to date. Install git and run ./install.sh again."; exit 1; }
+
 python=$(command -v python3)
 venv="$here/.venv"
 "$python" -m venv "$venv"

@@ -19,7 +19,8 @@ Nothing here is tied to one computer: each one gets its own config.json, and a
 different "topic" for each when there are several.
 
 Usage (python 3.10+):
-  python worker.py           wait for commands over MQTT (what the scheduled task runs)
+  python worker.py           wait for commands over MQTT (what the boot service runs); keeps
+                             this checkout up to date with git (see "auto_update")
   python worker.py check     test the MQTT broker and the add-on, then exit
   python worker.py run       one check-in now, without MQTT (for testing)
   python worker.py show      open the worker's Chromium on the coins page, to look at it
@@ -33,6 +34,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from logging.handlers import RotatingFileHandler
 
@@ -52,7 +54,8 @@ def default_data_dir():
 
 DATA = os.path.expanduser(os.path.expandvars(CONFIG.get("data_dir") or default_data_dir()))
 os.makedirs(DATA, exist_ok=True)
-HOST = socket.gethostname()
+# How this computer is shown in Home Assistant (device name, the sensor's ran_on); hostname by default.
+NAME = str(CONFIG.get("name") or socket.gethostname())
 
 # app.py reads these when imported.
 os.environ["AEC_DATA"] = DATA
@@ -97,6 +100,8 @@ _addr, _, _token = CONFIG["setup_code"].strip().partition("#")
 ADDON = _addr.rstrip("/")
 AUTH = {"Authorization": f"Bearer {_token}"}
 TOPIC = CONFIG.get("topic", "aliexpress_coins/pc").rstrip("/")
+# Entity and client IDs come from the topic: stable if the computer is renamed, one set per worker.
+SLUG = "".join(ch if ch.isalnum() else "_" for ch in TOPIC.lower()).strip("_")
 SYNCED = os.path.join(DATA, "login_synced")  # the add-on's login_expires when we last copied it
 SHUTDOWN_DELAY = int(CONFIG.get("shutdown_delay", 120))
 LANG = "pt" if str(CONFIG.get("language") or CONFIG.get("locale", "")).lower().startswith("pt") else "en"
@@ -125,7 +130,8 @@ class Status:
                | failed | shutting_down
     label      phase in the config's language (the Status sensor's state)
     the rest   detail, check_in and tasks (app.py's statuses), extra_coins,
-               started_at, finished_at, shutdown_after, shutdown_at, host, updated_at
+               started_at, finished_at, shutdown_after, shutdown_at, host (the config's
+               name), version (this checkout's commit), updated_at
     """
 
     FILE = os.path.join(DATA, "worker_status.json")
@@ -137,7 +143,7 @@ class Status:
                 self.data = json.load(f)
         except (OSError, ValueError):
             self.data = {}
-        self.data.update(phase="idle", host=HOST, shutdown_after=False, shutdown_at=None)
+        self.data.update(phase="idle", host=NAME, version=None, shutdown_after=False, shutdown_at=None)
 
     def set(self, phase=None, **fields):
         if phase:
@@ -166,6 +172,90 @@ class Status:
 status = Status()
 
 
+# ---- keeping up to date --------------------------------------------------------
+#
+# "python worker.py" runs a small supervisor: it fast-forwards this git checkout,
+# reinstalls the packages when requirements.txt changed, and starts the worker in a
+# child process ("worker.py child"). While idle, the child checks for new commits
+# every update_check_hours and exits with UPDATED when there are some; the
+# supervisor then updates and starts it again on the new code.
+
+REPO = os.path.dirname(HERE)
+AUTO_UPDATE = bool(CONFIG.get("auto_update", True))
+UPDATE_EVERY = max(0.25, float(CONFIG.get("update_check_hours", 6))) * 3600
+UPDATED = 75  # the child's exit code when an update is waiting
+
+
+def git(*args):
+    try:
+        return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def version():
+    r = git("rev-parse", "--short", "HEAD")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def can_update():
+    return AUTO_UPDATE and git("rev-parse", "--abbrev-ref", "@{u}").returncode == 0
+
+
+def update_waiting():
+    """True when the remote branch has commits this checkout lacks (fetches first)."""
+    if not can_update():
+        return False
+    r = git("fetch", "-q")
+    if r.returncode:
+        log.warning("update check: git fetch failed: %s", r.stderr.strip())
+        return False
+    r = git("rev-list", "--count", "HEAD..@{u}")
+    return r.returncode == 0 and int(r.stdout.strip() or 0) > 0
+
+
+def update():
+    """Fast-forward this checkout; reinstall the packages if requirements.txt changed."""
+    if not can_update():
+        if AUTO_UPDATE:
+            log.info("auto_update: not a git checkout with an upstream branch; not updating")
+        return False
+    before = version()
+    r = git("pull", "--ff-only", "-q")
+    if r.returncode:  # local edits or a rewritten history: keep running what is here
+        log.warning("update failed, keeping %s: %s", before, r.stderr.strip())
+        return False
+    after = version()
+    if after == before:
+        return False
+    log.info("updated %s -> %s", before, after)
+    if git("diff", "--quiet", before, after, "--", "pc_worker/requirements.txt").returncode:
+        log.info("requirements.txt changed: installing packages")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", os.path.join(HERE, "requirements.txt")])
+        subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"])
+    return True
+
+
+def supervise():
+    while True:
+        try:
+            update()
+        except Exception:
+            log.exception("update failed")
+        # The child's stdin is a pipe only this process holds: when the supervisor ends
+        # (the service is stopped), the child reads EOF and ends too, never left behind.
+        child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "child"], stdin=subprocess.PIPE)
+        try:
+            rc = child.wait()
+        except KeyboardInterrupt:
+            child.terminate()
+            return
+        if rc == UPDATED:
+            continue  # update and start again at once
+        log.warning("worker exited with %s; starting it again in 30 s", rc)
+        time.sleep(30)  # the broker or the network may not be up yet right after boot
+
+
 # ---- the add-on ------------------------------------------------------------
 
 async def addon(method, path, **kw):
@@ -182,7 +272,7 @@ async def push_to_addon(st):
     and to this worker's own Status entity over MQTT."""
     status.from_run(st)
     try:
-        await addon("POST", "/api/worker/state", json={**st, "ran_on": HOST})
+        await addon("POST", "/api/worker/state", json={**st, "ran_on": NAME})
     except Exception as e:  # the run goes on; the final state is sent again at the end
         log.warning("push to add-on failed: %s", e)
 
@@ -290,8 +380,8 @@ def discovery(client):
     Named after the topic, not the host: stable if the computer is renamed, and
     one set of entities per worker when there are several.
     """
-    slug = "".join(ch if ch.isalnum() else "_" for ch in TOPIC.lower()).strip("_")
-    device = {"identifiers": [f"{slug}_worker"], "name": f"{TEXT['device']} ({HOST})",
+    slug = SLUG
+    device = {"identifiers": [f"{slug}_worker"], "name": f"{TEXT['device']} ({NAME})",
               "manufacturer": "ha-aliexpress-coins", "model": "Worker",
               "configuration_url": "https://github.com/mmzanes/ha-aliexpress-coins/tree/main/pc_worker"}
     online = {"availability_topic": f"{TOPIC}/availability"}
@@ -324,7 +414,7 @@ async def serve():
     loop = asyncio.get_running_loop()
     commands = asyncio.Queue()
     m = CONFIG["mqtt"]
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"aliexpress-coins-{HOST}")
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"aliexpress-coins-{SLUG}")
     if m.get("username"):
         client.username_pw_set(m["username"], m.get("password"))
     client.will_set(f"{TOPIC}/availability", "offline", retain=True)
@@ -353,19 +443,34 @@ async def serve():
         loop.call_soon_threadsafe(commands.put_nowait, cmd)
 
     status.client = client
+    status.data["version"] = await asyncio.to_thread(version)
     client.on_connect, client.on_message = on_connect, on_message
     client.reconnect_delay_set(1, 30)
     client.connect_async(m["host"], int(m.get("port", 1883)), keepalive=30)
     client.loop_start()
+    busy = False
+
+    async def watch_for_updates():
+        while True:
+            await asyncio.sleep(UPDATE_EVERY)
+            if not busy and commands.empty() and await asyncio.to_thread(update_waiting):
+                log.info("an update is waiting: restarting to apply it")
+                commands.put_nowait({"action": "_restart"})
+                return
+
+    watcher = asyncio.create_task(watch_for_updates()) if can_update() else None
     try:
         while True:
             cmd = await commands.get()
             action = str(cmd.get("action") or "collect").lower()
+            if action == "_restart":
+                return UPDATED
             log.info("command: %s", cmd)
             if action not in ("collect", "tasks"):
                 log.warning("unknown action %r", action)
                 continue
             status.data["shutdown_after"] = bool(cmd.get("shutdown"))
+            busy = True
             try:
                 st = await check_in(tasks_only=action == "tasks")
                 result = {"status": st.get("status"), "detail": st.get("detail"),
@@ -383,9 +488,12 @@ async def serve():
                 info.wait_for_publish(10)
             except (RuntimeError, ValueError) as e:  # broker gone: Home Assistant times out and says so
                 log.warning("result not published: %s", e)
+            busy = False
             if result["shutdown"]:
                 shutdown_computer()
     finally:
+        if watcher:
+            watcher.cancel()
         try:
             client.publish(f"{TOPIC}/availability", "offline", retain=True).wait_for_publish(5)
         except (RuntimeError, ValueError):
@@ -397,7 +505,7 @@ async def check():
     import paho.mqtt.client as mqtt
 
     m = CONFIG["mqtt"]
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"aliexpress-coins-check-{HOST}")
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"aliexpress-coins-check-{SLUG}")
     if m.get("username"):
         client.username_pw_set(m["username"], m.get("password"))
     try:
@@ -424,14 +532,24 @@ async def show():
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if what == "serve":
-        while True:  # the broker or the network may not be up yet right after boot
-            try:
-                asyncio.run(serve())
-            except KeyboardInterrupt:
+        supervise()
+    elif what == "child":
+        def end_with_parent():
+            try:  # unbuffered: a buffered read blocks interpreter shutdown
+                while os.read(0, 4096):
+                    pass
+            except OSError:
                 return
-            except Exception:
-                log.exception("worker stopped; restarting in 30 s")
-                time.sleep(30)
+            log.info("the supervisor is gone; stopping")
+            os._exit(0)
+
+        threading.Thread(target=end_with_parent, daemon=True).start()
+        try:
+            rc = asyncio.run(serve()) or 1  # serve() returns only for an update
+        except KeyboardInterrupt:
+            rc = 0
+        logging.shutdown()
+        os._exit(rc)  # not sys.exit: the stdin thread is still reading
     elif what == "check":
         asyncio.run(check())
     elif what == "run":

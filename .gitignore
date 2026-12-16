@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .DS_Store
+# a worker's own settings and virtualenv, so git pull (auto_update) never conflicts
+pc_worker/config.json
+pc_worker/.venv/

@@ -34,7 +34,12 @@ with several workers, give each a different `topic`.
 
 ## Install
 
-1. Copy this repository (at least `aliexpress_coins/` and `pc_worker/`) to the computer.
+1. Clone this repository on the computer with git (on Windows: `winget install Git.Git`
+   first). A clone is what lets the worker keep itself up to date (`auto_update`):
+
+   ```
+   git clone https://github.com/mmzanes/ha-aliexpress-coins
+   ```
 2. Run the installer from `pc_worker`:
    - **Windows:** `.\install.ps1` in an administrator PowerShell. It adds the scheduled
      task **AliExpress Coins Worker**, which starts at boot, before anyone logs in.
@@ -46,12 +51,15 @@ with several workers, give each a different `topic`.
 
    | Key | |
    |---|---|
+   | `name` | how this computer is shown in Home Assistant (device name, the sensor's `ran_on`); empty: its hostname |
    | `mqtt` | broker host, port, user and password |
    | `setup_code` | in the add-on panel, **Import login from a computer** → **Copy** next to the setup code. If its address is not how this computer reaches Home Assistant, change it |
    | `topic` | MQTT topic prefix; default `aliexpress_coins/pc`. Different for each worker |
    | `locale`, `extra_tasks` | as in the add-on's options; `locale` also picks the language of the entities (`pt…` Portuguese, else English) |
    | `headless` | `null` (default): a normal Chromium where there is a screen, headless elsewhere. Set `true` if runs fail with a browser error |
    | `shutdown_delay` | seconds of warning before a shutdown; default 120 |
+   | `auto_update` | `true` (default): the worker keeps its clone up to date, see below |
+   | `update_check_hours` | how often an idle worker looks for updates; default 6 |
    | `data_dir` | optional; default `%LOCALAPPDATA%\aliexpress_coins`, `~/Library/Application Support/aliexpress_coins` or `~/.local/share/aliexpress_coins` |
 
 3. The installer tests the broker and the add-on (`MQTT: ok`, `Add-on: ok`) and starts the
@@ -60,15 +68,26 @@ with several workers, give each a different `topic`.
 Test without Home Assistant: `worker.py run` (one check-in now) or `worker.py show`
 (opens the worker's Chromium on the coins page), with the Python the installer used.
 
+## Updates
+
+With `auto_update` on, the boot service runs a small supervisor around the worker. At
+every start it fast-forwards the clone (`git pull --ff-only`) and, when
+`requirements.txt` changed, reinstalls the packages and Chromium. While the worker is
+idle it checks for new commits every `update_check_hours`; when there are some, it
+restarts on the new code between runs, never during one. Your `config.json` is not
+tracked by git, so updates never touch it. A clone with local edits that conflict is
+left as it is (logged in `worker.log`). The Status entity's `version` attribute shows
+the commit the worker runs.
+
 ## In Home Assistant
 
-The worker adds one device over MQTT discovery, **AliExpress Coins (<computer name>)**,
+The worker adds one device over MQTT discovery, **AliExpress Coins (<name>)**,
 named in the `locale`'s language (Portuguese or English). With the default topic:
 
 | Entity | |
 |---|---|
 | `binary_sensor.aliexpress_coins_pc` | **Online**: the worker is running |
-| `sensor.aliexpress_coins_pc_status` | **Status**: waiting, copying the login, checking in, doing the coin tasks, done, login expired, failed, shutting down. Its attributes: `phase` (the same as a key, for automations), `detail`, `check_in`, `tasks`, `extra_coins`, `started_at`, `finished_at`, `shutdown_after`, `shutdown_at`, `host` |
+| `sensor.aliexpress_coins_pc_status` | **Status**: waiting, copying the login, checking in, doing the coin tasks, done, login expired, failed, shutting down. Its attributes: `phase` (the same as a key, for automations), `detail`, `check_in`, `tasks`, `extra_coins`, `started_at`, `finished_at`, `shutdown_after`, `shutdown_at`, `host` (the `name`), `version` |
 | `button.aliexpress_coins_pc_collect` | **Check in now** on this computer (it stays on) |
 | `button.aliexpress_coins_pc_tasks` | **Coin tasks only** |
 | `button.aliexpress_coins_pc_keep_on` | **Keep on**: cancels a shutdown that is counting down, or the one the current run would do |

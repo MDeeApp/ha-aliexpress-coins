@@ -12,6 +12,11 @@ if (-not (Test-Path "$here\config.json")) {
     exit 1
 }
 
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Host "git not found: the worker needs it to keep itself up to date. Install it (winget install Git.Git), open a new PowerShell and run .\install.ps1 again."
+    exit 1
+}
+
 $python = (& py -3 -c "import sys; print(sys.executable)").Trim()
 Write-Host "Python: $python"
 & $python -m pip install --upgrade -r "$here\requirements.txt"
