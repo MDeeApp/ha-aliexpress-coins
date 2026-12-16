@@ -67,6 +67,8 @@ with open(os.path.join(DATA, "options.json"), "w", encoding="utf-8") as f:
 CONSOLE = bool(sys.stderr and sys.stderr.isatty())
 _handlers = [RotatingFileHandler(os.path.join(DATA, "worker.log"), maxBytes=1 << 20, backupCount=3, encoding="utf-8")]
 if CONSOLE:
+    for _stream in (sys.stdout, sys.stderr):  # a Windows console may not be UTF-8: never fail on a character
+        _stream.reconfigure(errors="replace")
     _handlers.append(logging.StreamHandler())
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=_handlers)
 log = logging.getLogger("worker")

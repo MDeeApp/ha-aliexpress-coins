@@ -75,7 +75,7 @@ LOGIN_COOKIES = ("xman_t", "xman_us_t")
 
 def load_options():
     try:
-        with open(f"{DATA}/options.json") as f:
+        with open(f"{DATA}/options.json", encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, ValueError):
         return {}
@@ -243,7 +243,7 @@ def reason_text(reason, t):
 
 def load_status():
     try:
-        with open(STATUS_FILE) as f:
+        with open(STATUS_FILE, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, ValueError):
         return {"status": "never_run", "detail": "", "checked_at": None, "last_success": None}
@@ -310,7 +310,7 @@ async def save_status(status, detail):
     st.pop("ran_on", None)  # a run here; the worker adds its own name to what it sends
     if status == "collected":
         st["last_success"] = now().date().isoformat()
-    with open(STATUS_FILE, "w") as f:
+    with open(STATUS_FILE, "w", encoding="utf-8") as f:
         json.dump(st, f)
     await push_state(st)
     return st
@@ -319,7 +319,7 @@ async def save_status(status, detail):
 async def save_tasks(key="tasks", **fields):
     st = load_status()
     st[key] = {**(st.get(key) or {}), **fields}
-    with open(STATUS_FILE, "w") as f:
+    with open(STATUS_FILE, "w", encoding="utf-8") as f:
         json.dump(st, f)
     await push_state(st)
 
@@ -412,7 +412,7 @@ def skip_reason(m):
 
 def load_seen():
     try:
-        with open(SEEN_FILE) as f:
+        with open(SEEN_FILE, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, ValueError):
         return None
@@ -538,7 +538,7 @@ async def do_tasks(ctx, page, run, force=frozenset()):
         else:
             reasons[str(m.get("taskId"))] = {"code": "nocomplete"}
     out_of_time = time.monotonic() >= deadline
-    with open(SEEN_FILE, "w") as f:
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(seen, f, ensure_ascii=False)
     tasks = tasks or []
     run["log"] = failures
@@ -681,7 +681,7 @@ async def collect(tasks_only=False, force=frozenset()):
                     text = (await page.inner_text("body"))[:5000]
                 except Exception as e:
                     text = f"(page unreadable: {e})"
-                with open(RUN_FILE, "w") as f:
+                with open(RUN_FILE, "w", encoding="utf-8") as f:
                     json.dump({"when": now().isoformat(), "url": page.url, "clicked": clicked,
                                "text": text, "task_log": run["log"], "mtop": mtop},
                               f, ensure_ascii=False, indent=1)
@@ -756,13 +756,13 @@ def import_token(new=False):
     """The token the extension sends; made on first use and kept in /data."""
     if not new:
         try:
-            with open(TOKEN_FILE) as f:
+            with open(TOKEN_FILE, encoding="utf-8") as f:
                 if token := f.read().strip():
                     return token
         except FileNotFoundError:
             pass
     token = secrets.token_urlsafe(24)
-    with open(os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    with open(os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         f.write(token)
     return token
 
@@ -882,7 +882,7 @@ async def worker_state(request):
         if key in body:
             st[key] = body[key]
     st["ran_on"] = str(body.get("ran_on") or "")[:64]
-    with open(STATUS_FILE, "w") as f:
+    with open(STATUS_FILE, "w", encoding="utf-8") as f:
         json.dump(st, f)
     await push_state(st)
     return web.json_response({"ok": True})
