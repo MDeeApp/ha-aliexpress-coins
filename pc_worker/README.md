@@ -49,77 +49,75 @@ with several workers, give each a different `topic`.
    | `mqtt` | broker host, port, user and password |
    | `setup_code` | in the add-on panel, **Import login from a computer** → **Copy** next to the setup code. If its address is not how this computer reaches Home Assistant, change it |
    | `topic` | MQTT topic prefix; default `aliexpress_coins/pc`. Different for each worker |
-   | `locale`, `extra_tasks` | as in the add-on's options |
+   | `locale`, `extra_tasks` | as in the add-on's options; `locale` also picks the language of the entities (`pt…` Portuguese, else English) |
    | `headless` | `null` (default): a normal Chromium where there is a screen, headless elsewhere. Set `true` if runs fail with a browser error |
    | `shutdown_delay` | seconds of warning before a shutdown; default 120 |
    | `data_dir` | optional; default `%LOCALAPPDATA%\aliexpress_coins`, `~/Library/Application Support/aliexpress_coins` or `~/.local/share/aliexpress_coins` |
 
 3. The installer tests the broker and the add-on (`MQTT: ok`, `Add-on: ok`) and starts the
-   worker. In Home Assistant a binary sensor named after the topic turns on:
-   `binary_sensor.aliexpress_coins_pc` for the default topic.
+   worker. In Home Assistant the worker's device appears (see below).
 
 Test without Home Assistant: `worker.py run` (one check-in now) or `worker.py show`
 (opens the worker's Chromium on the coins page), with the Python the installer used.
 
-## Commands (`<topic>/command`)
+## In Home Assistant
 
-| Payload | |
+The worker adds one device over MQTT discovery, **AliExpress Coins (<computer name>)**,
+named in the `locale`'s language (Portuguese or English). With the default topic:
+
+| Entity | |
 |---|---|
-| `{"action": "collect", "shutdown": false}` | check-in and coin tasks |
-| `{"action": "tasks"}` | only the coin tasks |
-| `{"action": "cancel_shutdown"}` | cancel a shutdown that is counting down |
+| `binary_sensor.aliexpress_coins_pc` | **Online**: the worker is running |
+| `sensor.aliexpress_coins_pc_status` | **Status**: waiting, copying the login, checking in, doing the coin tasks, done, login expired, failed, shutting down. Its attributes: `phase` (the same as a key, for automations), `detail`, `check_in`, `tasks`, `extra_coins`, `started_at`, `finished_at`, `shutdown_after`, `shutdown_at`, `host` |
+| `button.aliexpress_coins_pc_collect` | **Check in now** on this computer (it stays on) |
+| `button.aliexpress_coins_pc_tasks` | **Coin tasks only** |
+| `button.aliexpress_coins_pc_keep_on` | **Keep on**: cancels a shutdown that is counting down, or the one the current run would do |
 
-When the whole run is over, the worker publishes `{"status", "detail", "tasks_status",
-"shutdown"}` on `<topic>/result`. With `"shutdown": true` it then shuts the computer down
-after `shutdown_delay` seconds; the system shows its own warning.
+The buttons and Status are unavailable while the computer is off. The add-on's
+`sensor.aliexpress_coins` still has the coins result, with `ran_on` naming the computer.
 
-## Home Assistant automation
+### Wake, collect and turn off: the script blueprint
 
-Replace the two entities in `variables` with yours. The automation wakes the computer
-only if the worker is offline, asks it to shut down only in that case, and falls back to
-a check-in in the add-on if the worker does not come online.
+[![Import the blueprint](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fmmzanes%2Fha-aliexpress-coins%2Fblob%2Fmain%2Fblueprints%2Fscript%2Faliexpress_coins_worker.yaml)
+
+`blueprints/script/aliexpress_coins_worker.yaml` makes a script that does the whole
+cycle: wakes the computer if the worker is offline (with your Wake on LAN button),
+asks it to check in, waits for the result, and has it shut down afterwards if it was
+off before. When you run it you choose **Turn the computer off afterwards**: only if
+it was off (default), always or never. If the worker does not come online, it can
+check in with the add-on instead.
+
+Create a script from the blueprint, then run it from the script's page, a dashboard
+button, or your daily automation:
 
 ```yaml
-alias: AliExpress - Collect coins on a computer
-mode: single
 triggers:
   - trigger: time
     at: "09:00:00"
-variables:
-  worker: binary_sensor.aliexpress_coins_pc   # from the worker's topic
-  wake_button: button.wake_on_lan_my_computer # your Wake on LAN button
 actions:
-  - variables:
-      was_on: "{{ is_state(worker, 'on') }}"
-  - if:
-      - "{{ not was_on }}"
-    then:
-      - action: button.press
-        target:
-          entity_id: "{{ wake_button }}"
-      - wait_template: "{{ is_state(worker, 'on') }}"
-        timeout: "00:08:00"
-        continue_on_timeout: true
-  - if:
-      - "{{ is_state(worker, 'on') }}"
-    then:
-      - action: mqtt.publish
-        data:
-          topic: aliexpress_coins/pc/command
-          payload: "{{ {'action': 'collect', 'shutdown': not was_on} | to_json }}"
-      - wait_for_trigger:
-          - trigger: mqtt
-            topic: aliexpress_coins/pc/result
-        timeout: "01:15:00"
-        continue_on_timeout: true
-    else:
-      - action: hassio.addon_stdin
-        data:
-          addon: <your add-on slug>_aliexpress_coins
-          input: collect
+  - action: script.aliexpress_coins_collect_on_pc   # your script
+    response_variable: result
+  # result.status: collected, session_expired, error, timeout, offline, ...
+  # result.ran_on: worker, addon or none
 ```
 
-Add your notifications after it, on `sensor.aliexpress_coins`, as with the add-on alone.
+## MQTT topics
+
+| Topic | |
+|---|---|
+| `<topic>/availability` | `online` / `offline` (retained; `offline` is the MQTT will) |
+| `<topic>/status` | the Status entity's JSON, retained, at every step |
+| `<topic>/command` | commands, below |
+| `<topic>/result` | once per run, when it is over: `{"status", "detail", "tasks_status", "shutdown"}` |
+
+| Command payload | |
+|---|---|
+| `{"action": "collect", "shutdown": false}` | check-in and coin tasks |
+| `{"action": "tasks"}` | only the coin tasks |
+| `{"action": "cancel_shutdown"}` | keep the computer on; handled at once, even during a run |
+
+With `"shutdown": true`, the worker shuts the computer down `shutdown_delay` seconds
+after the run; the system shows its own warning.
 
 ## Notes
 

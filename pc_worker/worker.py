@@ -99,6 +99,71 @@ AUTH = {"Authorization": f"Bearer {_token}"}
 TOPIC = CONFIG.get("topic", "aliexpress_coins/pc").rstrip("/")
 SYNCED = os.path.join(DATA, "login_synced")  # the add-on's login_expires when we last copied it
 SHUTDOWN_DELAY = int(CONFIG.get("shutdown_delay", 120))
+LANG = "pt" if str(CONFIG.get("language") or CONFIG.get("locale", "")).lower().startswith("pt") else "en"
+
+# What Home Assistant shows: entity names and the Status sensor's text, in the config's language.
+TEXT = {
+    "en": {"device": "AliExpress Coins", "online": "Online", "status": "Status", "collect": "Check in now",
+           "tasks": "Coin tasks only", "keep_on": "Keep on (cancel shutdown)",
+           "idle": "Waiting for a command", "syncing_login": "Copying the login", "checking_in": "Checking in",
+           "doing_tasks": "Doing the coin tasks", "done": "Done", "session_expired": "Login expired",
+           "failed": "Failed", "shutting_down": "Shutting down"},
+    "pt": {"device": "AliExpress Coins", "online": "Online", "status": "Status", "collect": "Coletar agora",
+           "tasks": "Só as tarefas extras", "keep_on": "Manter ligado (cancelar desligamento)",
+           "idle": "Aguardando comando", "syncing_login": "Copiando o login", "checking_in": "Fazendo o check-in",
+           "doing_tasks": "Fazendo as tarefas extras", "done": "Concluído", "session_expired": "Login expirado",
+           "failed": "Falhou", "shutting_down": "Desligando"},
+}[LANG]
+# Check-in results (app.py's status) that end a run, and the phase each one ends in.
+END_PHASE = {"collected": "done", "session_expired": "session_expired"}
+
+
+class Status:
+    """The worker's state, published retained on <topic>/status as JSON.
+
+    phase      idle | syncing_login | checking_in | doing_tasks | done | session_expired
+               | failed | shutting_down
+    label      phase in the config's language (the Status sensor's state)
+    the rest   detail, check_in and tasks (app.py's statuses), extra_coins,
+               started_at, finished_at, shutdown_after, shutdown_at, host, updated_at
+    """
+
+    FILE = os.path.join(DATA, "worker_status.json")
+
+    def __init__(self):
+        self.client = None
+        try:  # keep the last run's result across restarts; a fresh start waits for a command
+            with open(self.FILE, encoding="utf-8") as f:
+                self.data = json.load(f)
+        except (OSError, ValueError):
+            self.data = {}
+        self.data.update(phase="idle", host=HOST, shutdown_after=False, shutdown_at=None)
+
+    def set(self, phase=None, **fields):
+        if phase:
+            self.data["phase"] = phase
+        self.data.update(fields)
+        self.data["label"] = TEXT[self.data["phase"]]
+        self.data["updated_at"] = aec.now().isoformat(timespec="seconds")
+        with open(self.FILE, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False)
+        if self.client is not None:
+            self.client.publish(f"{TOPIC}/status", json.dumps(self.data, ensure_ascii=False), retain=True)
+
+    def from_run(self, st):
+        """Follow app.py's status while a run goes on."""
+        tk = st.get("tasks") or {}
+        fields = {"detail": st.get("detail") or "", "check_in": st.get("status"), "tasks": tk.get("status"),
+                  "extra_coins": tk.get("coins", 0) if tk.get("date") == aec.now().date().isoformat() else 0}
+        if self.data["phase"] in ("syncing_login", "checking_in", "doing_tasks") and st.get("status") == "running":
+            self.set("checking_in", **fields)
+        elif self.data["phase"] in ("syncing_login", "checking_in", "doing_tasks") and tk.get("status") == "running":
+            self.set("doing_tasks", **fields)
+        else:  # between runs, or a step finished: the numbers change, check_in() sets the final phase
+            self.set(**fields)
+
+
+status = Status()
 
 
 # ---- the add-on ------------------------------------------------------------
@@ -113,7 +178,9 @@ async def addon(method, path, **kw):
 
 
 async def push_to_addon(st):
-    """Replaces app.push_state: the status goes to the add-on, which owns the sensor."""
+    """Replaces app.push_state: the status goes to the add-on, which owns the sensor,
+    and to this worker's own Status entity over MQTT."""
+    status.from_run(st)
     try:
         await addon("POST", "/api/worker/state", json={**st, "ran_on": HOST})
     except Exception as e:  # the run goes on; the final state is sent again at the end
@@ -136,6 +203,7 @@ async def sync_login(force=False):
     expires = (await addon("GET", "/ping")).get("login_expires") or ""
     if not force and read_synced() == expires and os.path.isdir(aec.PROFILE):
         return False
+    status.set("syncing_login", detail="")
     body = await addon("GET", "/api/worker/login")
     cookies = login_import.parse(json.dumps(body["cookies"]))
     os.makedirs(aec.PROFILE, exist_ok=True)
@@ -155,7 +223,10 @@ async def sync_login(force=False):
 
 async def check_in(tasks_only=False):
     """Copy the login if needed, run, and retry once with a fresh copy if it was refused."""
+    status.set("checking_in", started_at=aec.now().isoformat(timespec="seconds"), finished_at=None,
+               shutdown_at=None, detail="", check_in=None, tasks=None)
     copied = await sync_login()
+    status.set("checking_in")
     await aec.run_collect(tasks_only=tasks_only)
     st = aec.load_status()
     if st.get("status") == "session_expired" and not copied:
@@ -163,9 +234,11 @@ async def check_in(tasks_only=False):
         if os.path.exists(SYNCED):
             os.remove(SYNCED)
         await sync_login(force=True)
+        status.set("checking_in")
         await aec.run_collect(tasks_only=tasks_only)
         st = aec.load_status()
     await push_to_addon(st)  # in case a step's push was lost
+    status.set(END_PHASE.get(st.get("status"), "failed"), finished_at=aec.now().isoformat(timespec="seconds"))
     return st
 
 
@@ -189,9 +262,18 @@ def shutdown_computer():
     else:  # macOS and Linux shutdown both take +minutes and a message
         ok = _run(["sudo", "-n", "shutdown", "-h", f"+{minutes}", msg])
     log.info("shutdown in %d min%s", minutes, "" if ok else " FAILED")
+    if ok:
+        at = aec.now() + aec.datetime.timedelta(seconds=SHUTDOWN_DELAY)
+        status.set("shutting_down", shutdown_at=at.isoformat(timespec="seconds"))
 
 
 def cancel_shutdown():
+    """Keep the computer on: cancel a pending shutdown, and drop the one the current run would do."""
+    status.data["shutdown_after"] = False
+    if status.data["phase"] == "shutting_down":
+        status.set("done", shutdown_at=None)
+    else:
+        status.set()
     if sys.platform == "win32":
         _run(["shutdown", "/a"])
     elif sys.platform == "darwin":  # macOS shutdown has no -c: the pending one is a process
@@ -203,20 +285,37 @@ def cancel_shutdown():
 # ---- MQTT ------------------------------------------------------------------
 
 def discovery(client):
-    """An MQTT binary_sensor in Home Assistant that is on while this worker runs."""
-    # Named after the topic, not the host: one entity per worker, stable if the computer is renamed.
+    """One Home Assistant device per worker: Online, Status and three buttons.
+
+    Named after the topic, not the host: stable if the computer is renamed, and
+    one set of entities per worker when there are several.
+    """
     slug = "".join(ch if ch.isalnum() else "_" for ch in TOPIC.lower()).strip("_")
-    uid = f"{slug}_worker"
-    client.publish(f"homeassistant/binary_sensor/{uid}/config", json.dumps({
-        "name": "AliExpress worker",
-        "unique_id": uid,
-        "default_entity_id": f"binary_sensor.{slug}",
-        "device_class": "connectivity",
-        "state_topic": f"{TOPIC}/availability",
-        "payload_on": "online",
-        "payload_off": "offline",
-        "device": {"identifiers": [uid], "name": f"AliExpress Coins worker ({HOST})", "manufacturer": "ha-aliexpress-coins"},
-    }), retain=True)
+    device = {"identifiers": [f"{slug}_worker"], "name": f"{TEXT['device']} ({HOST})",
+              "manufacturer": "ha-aliexpress-coins", "model": "Worker",
+              "configuration_url": "https://github.com/mmzanes/ha-aliexpress-coins/tree/main/pc_worker"}
+    online = {"availability_topic": f"{TOPIC}/availability"}
+
+    def entity(component, key, entity_id, **config):
+        client.publish(f"homeassistant/{component}/{slug}_{key}/config", json.dumps(
+            {"unique_id": f"{slug}_{key}", "default_entity_id": f"{component}.{entity_id}",
+             "device": device, **config}, ensure_ascii=False), retain=True)
+
+    def button(key, command, icon):
+        entity("button", key, f"{slug}_{key}", name=TEXT[key], icon=icon,
+               command_topic=f"{TOPIC}/command", payload_press=json.dumps(command), **online)
+
+    # The connectivity sensor keeps its first unique_id so existing automations keep it.
+    client.publish(f"homeassistant/binary_sensor/{slug}_worker/config", json.dumps({
+        "name": TEXT["online"], "unique_id": f"{slug}_worker", "default_entity_id": f"binary_sensor.{slug}",
+        "device_class": "connectivity", "state_topic": f"{TOPIC}/availability",
+        "payload_on": "online", "payload_off": "offline", "device": device}, ensure_ascii=False), retain=True)
+    entity("sensor", "status", f"{slug}_status", name=TEXT["status"], icon="mdi:hand-coin",
+           state_topic=f"{TOPIC}/status", value_template="{{ value_json.label }}",
+           json_attributes_topic=f"{TOPIC}/status", **online)
+    button("collect", {"action": "collect", "shutdown": False}, "mdi:hand-coin")
+    button("tasks", {"action": "tasks", "shutdown": False}, "mdi:format-list-checks")
+    button("keep_on", {"action": "cancel_shutdown"}, "mdi:power-plug")
 
 
 async def serve():
@@ -238,6 +337,7 @@ async def serve():
         c.subscribe(f"{TOPIC}/command")
         discovery(c)
         c.publish(f"{TOPIC}/availability", "online", retain=True)
+        loop.call_soon_threadsafe(status.set)  # republish the current state (retained)
 
     def on_message(c, userdata, msg):
         try:
@@ -246,8 +346,13 @@ async def serve():
             cmd = {"action": msg.payload.decode(errors="replace").strip()}
         if not isinstance(cmd, dict):
             cmd = {"action": str(cmd)}
+        if str(cmd.get("action")).lower() == "cancel_shutdown":  # now, even in the middle of a run
+            log.info("command: %s", cmd)
+            loop.call_soon_threadsafe(cancel_shutdown)
+            return
         loop.call_soon_threadsafe(commands.put_nowait, cmd)
 
+    status.client = client
     client.on_connect, client.on_message = on_connect, on_message
     client.reconnect_delay_set(1, 30)
     client.connect_async(m["host"], int(m.get("port", 1883)), keepalive=30)
@@ -257,12 +362,10 @@ async def serve():
             cmd = await commands.get()
             action = str(cmd.get("action") or "collect").lower()
             log.info("command: %s", cmd)
-            if action == "cancel_shutdown":
-                cancel_shutdown()
-                continue
             if action not in ("collect", "tasks"):
                 log.warning("unknown action %r", action)
                 continue
+            status.data["shutdown_after"] = bool(cmd.get("shutdown"))
             try:
                 st = await check_in(tasks_only=action == "tasks")
                 result = {"status": st.get("status"), "detail": st.get("detail"),
@@ -272,13 +375,15 @@ async def serve():
                 result = {"status": "error", "detail": f"{type(e).__name__}: {e}"[:500]}
                 await push_to_addon({**aec.load_status(), "status": "error", "detail": result["detail"],
                                      "checked_at": aec.now().isoformat(timespec="seconds")})
-            result["shutdown"] = bool(cmd.get("shutdown"))
+                status.set("failed", detail=result["detail"], finished_at=aec.now().isoformat(timespec="seconds"))
+            # "Keep on" during the run clears shutdown_after: the computer then stays on.
+            result["shutdown"] = status.data["shutdown_after"]
             info = client.publish(f"{TOPIC}/result", json.dumps(result))
             try:
                 info.wait_for_publish(10)
             except (RuntimeError, ValueError) as e:  # broker gone: Home Assistant times out and says so
                 log.warning("result not published: %s", e)
-            if cmd.get("shutdown"):
+            if result["shutdown"]:
                 shutdown_computer()
     finally:
         try:

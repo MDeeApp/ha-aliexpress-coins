@@ -1,0 +1,132 @@
+blueprint:
+  name: AliExpress Coins - collect on a worker computer
+  description: >
+    Wakes the computer that runs the AliExpress Coins worker (if it is off and you
+    give a Wake on LAN button), asks it to check in and do the coin tasks, waits for
+    the result, and has it shut down afterwards if it was off before.
+    If the worker does not come online, it can check in with the add-on instead.
+    Run it from the UI, a dashboard button or an automation; it returns the result
+    as a response variable.
+  domain: script
+  source_url: https://github.com/mmzanes/ha-aliexpress-coins/blob/main/blueprints/script/aliexpress_coins_worker.yaml
+  input:
+    worker_online:
+      name: Worker online sensor
+      description: The worker's Online sensor (binary_sensor.<topic>, e.g. binary_sensor.aliexpress_coins_pc).
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+              integration: mqtt
+    topic:
+      name: Worker MQTT topic
+      description: The "topic" in the worker's config.json.
+      default: aliexpress_coins/pc
+      selector:
+        text:
+    wake_button:
+      name: Wake on LAN button (optional)
+      description: Pressed when the worker is offline. Leave empty to only use the worker while the computer is on.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain: button
+    wake_timeout:
+      name: Wait for the computer
+      description: How long to wait for the worker to come online after the wake.
+      default: 8
+      selector:
+        number:
+          min: 1
+          max: 30
+          unit_of_measurement: min
+    run_timeout:
+      name: Wait for the run
+      description: How long a check-in with the coin tasks may take.
+      default: 75
+      selector:
+        number:
+          min: 5
+          max: 180
+          unit_of_measurement: min
+    fallback_addon:
+      name: Fallback to the add-on (optional)
+      description: If the worker does not come online, check in with this add-on instead. Leave empty for no fallback.
+      default: ""
+      selector:
+        addon:
+
+mode: single
+icon: mdi:hand-coin
+fields:
+  shutdown:
+    name: Turn the computer off afterwards
+    description: auto turns it off only if it was off before this run.
+    default: auto
+    selector:
+      select:
+        mode: list
+        options:
+          - label: Only if it was off (auto)
+            value: auto
+          - label: Always
+            value: always
+          - label: Never
+            value: never
+
+sequence:
+  - variables:
+      worker: !input worker_online
+      topic: !input topic
+      wake_button: !input wake_button
+      wake_timeout: !input wake_timeout
+      run_timeout: !input run_timeout
+      fallback_addon: !input fallback_addon
+      was_on: "{{ is_state(worker, 'on') }}"
+      mode: "{{ shutdown | default('auto', true) }}"
+      shutdown_after: "{{ mode == 'always' or (mode == 'auto' and not was_on) }}"
+      result: "{{ {'status': 'offline', 'detail': 'The worker is offline', 'ran_on': 'none'} }}"
+  - alias: Wake the computer
+    if:
+      - "{{ not was_on and wake_button | length > 0 }}"
+    then:
+      - action: button.press
+        target:
+          entity_id: "{{ wake_button }}"
+      - wait_template: "{{ is_state(worker, 'on') }}"
+        timeout:
+          minutes: "{{ wake_timeout }}"
+        continue_on_timeout: true
+  - alias: Run on the worker, or fall back to the add-on
+    if:
+      - "{{ is_state(worker, 'on') }}"
+    then:
+      - action: mqtt.publish
+        data:
+          topic: "{{ topic }}/command"
+          payload: "{{ {'action': 'collect', 'shutdown': shutdown_after} | to_json }}"
+      - wait_for_trigger:
+          - trigger: mqtt
+            topic: "{{ topic }}/result"
+        timeout:
+          minutes: "{{ run_timeout }}"
+        continue_on_timeout: true
+      - variables:
+          result: "{{ dict(wait.trigger.payload_json, ran_on='worker') if wait.trigger else {'status': 'timeout', 'detail': 'The worker did not answer in time', 'ran_on': 'worker'} }}"
+    else:
+      - if:
+          - "{{ fallback_addon | length > 0 }}"
+        then:
+          - action: hassio.addon_stdin
+            data:
+              addon: "{{ fallback_addon }}"
+              input: collect
+          - delay: 5
+          - wait_template: "{{ not is_state('sensor.aliexpress_coins', 'running') }}"
+            timeout:
+              minutes: "{{ run_timeout }}"
+          - variables:
+              result: "{{ {'status': states('sensor.aliexpress_coins'), 'detail': state_attr('sensor.aliexpress_coins', 'detail'), 'ran_on': 'addon'} }}"
+  - stop: Done
+    response_variable: result
