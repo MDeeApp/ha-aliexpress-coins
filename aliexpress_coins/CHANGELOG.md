@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0
+
+- **Run the check-in on another computer**: the new `pc_worker/` runs the same check-in
+  and coin tasks in a Chromium on any Windows, macOS or Linux computer, started over MQTT
+  (Home Assistant can wake it with Wake on LAN first and turn it off afterwards). The add-on keeps the login, the
+  panel and the sensor. See `pc_worker/README.md`.
+- On the extension port (8100), for the worker and with the same token:
+  `GET /api/worker/login` hands out the login's cookies and `POST /api/worker/state`
+  takes the worker's status, which the panel and the sensor then show.
+- `sensor.aliexpress_coins` has a new `ran_on` attribute: `Home Assistant` or the computer's name.
+
 ## 0.9.0
 
 - **Coupons are gone**: the panel's Coupons card, `POST /api/coupons`, the

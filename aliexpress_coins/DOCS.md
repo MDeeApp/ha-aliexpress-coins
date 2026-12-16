@@ -295,3 +295,10 @@ The browser always uses the time zone set in Home Assistant.
   kept, in `/data/profile`, plus the extension's token in `/data/import_token`.
 - **Login import** opens the profile with Playwright, deletes its AliExpress cookies
   and adds the imported ones.
+
+## Running the check-in on another computer
+
+Chromium is heavy for a Raspberry Pi. With port `8100/tcp` mapped, a Windows, macOS or
+Linux computer on your network can do the runs instead: Home Assistant wakes it, sends the command over MQTT and turns it off
+again. The login, this panel and the sensor stay here. See `pc_worker/README.md` in the
+repository.

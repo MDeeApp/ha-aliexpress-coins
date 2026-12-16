@@ -21,6 +21,12 @@ Chrome extension in extension/; every request needs the panel's token:
 
   GET  /ping          check the address and token
   POST /api/login     replace the login with the cookies in the body
+  GET  /api/worker/login   the login's cookies, for the worker (pc_worker/)
+  POST /api/worker/state   the worker's check-in status, shown here and in the sensor
+
+The same file runs on another computer as a library of pc_worker/worker.py: it sets
+AEC_DATA before the import and replaces push_state, and nothing below starts the
+web server, Xvfb or the stdin listener there.
 """
 import asyncio
 import collections
@@ -45,7 +51,7 @@ from playwright.async_api import async_playwright
 
 import login_import
 
-DATA = "/data"
+DATA = os.environ.get("AEC_DATA", "/data")  # the worker keeps its own folder
 PROFILE = f"{DATA}/profile"
 COOKIES = f"{PROFILE}/Default/Cookies"
 STATUS_FILE = f"{DATA}/status.json"
@@ -58,7 +64,9 @@ PANEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
 COIN_URL = "https://m.aliexpress.com/p/coin-index/index.html"
 DISPLAY = ":99"
 W, H = 412, 915  # phone-shaped screen so the noVNC view fits a phone
-CHROME = sorted(glob.glob("/ms-playwright/chromium-*/chrome-linux/chrome"))[-1]
+# The image's Chromium; None on the worker, where Playwright uses its own download.
+CHROME = (sorted(glob.glob("/ms-playwright/chromium-*/chrome-linux/chrome")) or [None])[-1]
+HEADLESS = os.environ.get("AEC_HEADLESS") == "1"  # only the worker sets it
 LOGIN_TIMEOUT = 15 * 60
 SENSOR = "sensor.aliexpress_coins"
 # Login ticket cookies: set at login with a ~1 year expiry, never refreshed by visits.
@@ -270,6 +278,7 @@ async def push_state(st):
         "detail": st.get("detail"),
         "checked_at": st.get("checked_at"),
         "login_expires": login_expires(),
+        "ran_on": st.get("ran_on") or "Home Assistant",
     }
     if EXTRA_TASKS:
         tk = st.get("tasks") or {}
@@ -298,6 +307,7 @@ async def push_state(st):
 async def save_status(status, detail):
     st = load_status()
     st.update(status=status, detail=detail, checked_at=now().isoformat(timespec="seconds"))
+    st.pop("ran_on", None)  # a run here; the worker adds its own name to what it sends
     if status == "collected":
         st["last_success"] = now().date().isoformat()
     with open(STATUS_FILE, "w") as f:
@@ -327,14 +337,15 @@ async def launch(pw):
     # has no check-in ("earn coins on app" QR only).
     dev = dict(pw.devices["Pixel 7"])
     dev.pop("default_browser_type", None)
+    # In the add-on: the image's Chromium on Xvfb. On the worker: Playwright's own, on that computer.
+    where = {"executable_path": CHROME, "env": {**os.environ, "DISPLAY": DISPLAY}} if CHROME else {}
     return await pw.chromium.launch_persistent_context(
         PROFILE,
-        executable_path=CHROME,
-        headless=False,
+        headless=HEADLESS,
         locale=LOCALE,
         timezone_id=TIMEZONE,
         args=CHROME_ARGS,
-        env={**os.environ, "DISPLAY": DISPLAY},
+        **where,
         **dev,
     )
 
@@ -839,6 +850,44 @@ async def ext_login(request):
     return web.json_response({"imported": count, "login_expires": login_expires()})
 
 
+async def worker_login(request):
+    """The profile's AliExpress cookies, for the worker to check in with the same login.
+
+    Opens Chromium for a few seconds to read them; the worker asks only when
+    login_expires (from /ping) changed since its last copy, or its copy stopped working.
+    """
+    if lock.locked():
+        return web.json_response({"error": "A check-in or login is running, try again in a minute"}, status=409)
+    async with lock:
+        async with async_playwright() as pw:
+            ctx = await launch(pw)
+            try:
+                cookies = await ctx.cookies()
+            finally:
+                await ctx.close()
+    cookies = [c for c in cookies if login_import.DOMAIN_RE.search(c.get("domain", "").lstrip("."))]
+    if not any(c["name"] in login_import.LOGIN for c in cookies):
+        return web.json_response({"error": "No AliExpress login here; log in from the panel first"}, status=404)
+    return web.json_response({"cookies": cookies, "login_expires": login_expires()})
+
+
+async def worker_state(request):
+    """The worker's status: becomes this add-on's, so the panel, the sensor and
+    the keepalive all show the run that happened on the worker's computer."""
+    body = await request.json()
+    if not isinstance(body, dict) or not isinstance(body.get("status"), str):
+        return web.json_response({"error": "Expected the worker's status object"}, status=400)
+    st = load_status()
+    for key in ("status", "detail", "checked_at", "last_success", "tasks"):
+        if key in body:
+            st[key] = body[key]
+    st["ran_on"] = str(body.get("ran_on") or "")[:64]
+    with open(STATUS_FILE, "w") as f:
+        json.dump(st, f)
+    await push_state(st)
+    return web.json_response({"ok": True})
+
+
 def ingress(request):
     return request.headers.get("X-Ingress-Path", "")
 
@@ -1123,6 +1172,8 @@ async def on_startup(app):
     ext = web.Application(middlewares=[need_token], client_max_size=login_import.MAX_TEXT + 1024)
     ext.router.add_get("/ping", ext_ping)
     ext.router.add_post("/api/login", ext_login)
+    ext.router.add_get("/api/worker/login", worker_login)
+    ext.router.add_post("/api/worker/state", worker_state)
     app["ext"] = web.AppRunner(ext, access_log=None)
     await app["ext"].setup()
     await web.TCPSite(app["ext"], port=IMPORT_PORT).start()
@@ -1148,4 +1199,5 @@ app.router.add_post("/login/import", panel_import)
 app.router.add_post("/login/token", panel_token)
 app.router.add_get("/last.png", last_png)
 app.router.add_static("/novnc/", "/usr/share/novnc")
-web.run_app(app, port=8099)
+if __name__ == "__main__":
+    web.run_app(app, port=8099)

@@ -1,0 +1,14 @@
+{
+  "mqtt": {
+    "host": "homeassistant.local",
+    "port": 1883,
+    "username": "mqtt-user",
+    "password": "mqtt-password"
+  },
+  "setup_code": "http://homeassistant.local:8100/#paste-the-panel-setup-code-here",
+  "topic": "aliexpress_coins/pc",
+  "locale": "pt-BR",
+  "extra_tasks": true,
+  "headless": null,
+  "shutdown_delay": 120
+}

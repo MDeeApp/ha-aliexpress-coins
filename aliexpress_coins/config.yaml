@@ -1,5 +1,5 @@
 name: AliExpress Coins
-version: "0.9.0"
+version: "0.10.0"
 slug: aliexpress_coins
 description: Daily AliExpress coins check-in from a real Chromium, with a login panel inside Home Assistant
 url: https://github.com/mmzanes/ha-aliexpress-coins
